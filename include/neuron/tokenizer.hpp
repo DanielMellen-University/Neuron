@@ -24,9 +24,10 @@ struct Vocabulary {
   bool smollm = false;
   bool byte_bpe = false;  // GPT-2 byte alphabet, with the Qwen2 pre-tokenizer.
   std::vector<std::string> merges;
+  bool raw_bytes = false;  // One token per byte with no special IDs.
 };
 
-// Llama score-ordered merging and Qwen2 rank-ordered byte BPE.
+// Llama score-ordered merging, Qwen2 byte BPE, and Synapse byte IDs.
 class Tokenizer {
  public:
   explicit Tokenizer(Vocabulary vocabulary);

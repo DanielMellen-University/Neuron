@@ -15,7 +15,16 @@ namespace {
 [[noreturn]] void fail(const std::string& message) { throw std::runtime_error("tokenizer: " + message); }
 Vocabulary load_vocabulary(const Gguf& file) {
   const auto model = file.at("tokenizer.ggml.model").string();
-  if (model != "llama" && model != "gpt2") fail("only llama and Qwen2 byte BPE vocabularies are supported");
+  if (model == "synapse-byte") {
+    Vocabulary bytes;
+    bytes.raw_bytes = true;
+    bytes.bos = bytes.eos = -1;
+    bytes.add_bos = bytes.add_space_prefix = false;
+    for (const auto& token : file.at("tokenizer.ggml.tokens").array())
+      bytes.tokens.push_back({token.string(), 0, 6});
+    return bytes;
+  }
+  if (model != "llama" && model != "gpt2") fail("unsupported tokenizer model: " + model);
   if (model == "gpt2" && file.at("tokenizer.ggml.pre").string() != "qwen2" &&
       file.at("tokenizer.ggml.pre").string() != "smollm") fail("unsupported BPE pre-tokenizer");
   const auto& tokens = file.at("tokenizer.ggml.tokens").array();
@@ -55,6 +64,16 @@ Tokenizer::Tokenizer(const Gguf& file) : Tokenizer(load_vocabulary(file)) {}
 Tokenizer::Tokenizer(Vocabulary vocabulary) : vocabulary_(std::move(vocabulary)) {
   if (vocabulary_.tokens.empty() || vocabulary_.tokens.size() > static_cast<std::size_t>(INT32_MAX))
     fail("invalid vocabulary size");
+  if (vocabulary_.raw_bytes) {
+    if (size() != bytes_.size()) fail("Synapse vocabulary must have 256 byte IDs");
+    for (std::size_t byte = 0; byte < size(); ++byte) {
+      char name[7]; std::snprintf(name, sizeof(name), "<0x%02X>", static_cast<unsigned>(byte));
+      if (vocabulary_.tokens[byte].text != name) fail("invalid Synapse byte token order");
+    }
+    vocabulary_.bos = vocabulary_.eos = -1;
+    vocabulary_.add_bos = vocabulary_.add_eos = vocabulary_.add_space_prefix = false;
+    return;
+  }
   auto valid_id = [&](std::int32_t id) { return id >= 0 && static_cast<std::size_t>(id) < size(); };
   if (!valid_id(vocabulary_.bos) || !valid_id(vocabulary_.eos)) fail("invalid BOS or EOS");
   bytes_.fill(-1);
@@ -167,6 +186,12 @@ void Tokenizer::encode_symbols(const std::string& text, std::vector<std::int32_t
   }
 }
 std::vector<std::int32_t> Tokenizer::encode(std::string_view text, bool add_special, bool parse_special) const {
+  if (vocabulary_.raw_bytes) {
+    std::vector<std::int32_t> out;
+    out.reserve(text.size());
+    for (char byte : text) out.push_back(static_cast<unsigned char>(byte));
+    return out;
+  }
   struct Fragment { std::string_view text; std::int32_t id = -1; };
   std::vector<Fragment> fragments;
   if (!text.empty()) fragments.push_back({text});
@@ -204,6 +229,7 @@ const std::string& Tokenizer::text(std::int32_t id) const {
 std::string Tokenizer::piece(std::int32_t id) const {
   if (id < 0 || static_cast<std::size_t>(id) >= size()) fail("token id out of range");
   const auto& token = vocabulary_.tokens[static_cast<std::size_t>(id)];
+  if (vocabulary_.raw_bytes) return std::string(1, static_cast<char>(id));
   if (token.type == 3) return {};
   if (token.type == 6) {
     for (std::size_t i = 0; i < bytes_.size(); ++i) if (bytes_[i] == id) return std::string(1, static_cast<char>(i));
@@ -224,6 +250,7 @@ std::string Tokenizer::piece(std::int32_t id) const {
   return out;
 }
 bool Tokenizer::is_eog(std::int32_t token) const {
+  if (vocabulary_.raw_bytes) return false;
   if (token == eos()) return true;
   if (!vocabulary_.byte_bpe || token < 0 || static_cast<std::size_t>(token) >= size()) return false;
   const auto& text = vocabulary_.tokens[static_cast<std::size_t>(token)].text;
