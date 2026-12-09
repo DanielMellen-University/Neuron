@@ -175,3 +175,94 @@ NEURON_TEST(perplexity_scores_second_half_and_resets_chunks) {
   CHECK_LT(std::abs(neuron::token_nll(logits, 1) - std::log(3.0)), 1e-11);
   CHECK_THROWS_AS(neuron::token_nll(logits, -1), std::invalid_argument);
 }
+
+namespace {
+fixture::Bytes synapse_model(bool tied, std::uint32_t version = 1) {
+  fixture::Bytes b;
+  b.header(tied ? 20u : 21u, 10);
+  b.text("general.architecture", "synapse");
+  b.uint("synapse.version", version);
+  b.uint("synapse.embedding_length", 3);
+  b.uint("synapse.feed_forward_length", 1);
+  b.uint("synapse.block_count", 1);
+  b.uint("synapse.attention.head_count", 1);
+  b.uint("synapse.context_length", 2);
+  b.key("synapse.attention.layer_norm_epsilon", 6); b.put(0.75f);
+  b.text("tokenizer.ggml.model", "synapse-byte");
+  b.key("tokenizer.ggml.tokens", 9); b.put<std::uint32_t>(8); b.put<std::uint64_t>(256);
+  for (unsigned byte = 0; byte < 256; ++byte) {
+    char name[7]; std::snprintf(name, sizeof(name), "<0x%02X>", byte);
+    b.string(name);
+  }
+  struct Tensor { std::string name; std::vector<std::uint64_t> dims; std::vector<float> values; };
+  std::vector<float> embedding(3 * 256, 0.0f);
+  embedding[3 * 4] = 1.0f; embedding[3 * 5 + 1] = 1.0f;
+  const std::vector<float> zeros(3, 0.0f), projection(9, 0.0f), gain(3, 1.0f);
+  std::vector<Tensor> tensors{
+    {"token_embd.weight", {3,256}, embedding},
+    {"position_embd.weight", {3,2}, {0,0,0, 0,1,0}},
+    {"output_norm.weight", {3}, gain},
+    {"output_norm.bias", {3}, zeros},
+    {"blk.0.attn_norm.weight", {3}, gain},
+    {"blk.0.attn_norm.bias", {3}, zeros},
+    {"blk.0.attn_q.weight", {3,3}, projection},
+    {"blk.0.attn_q.bias", {3}, zeros},
+    {"blk.0.attn_k.weight", {3,3}, projection},
+    {"blk.0.attn_k.bias", {3}, zeros},
+    {"blk.0.attn_v.weight", {3,3}, projection},
+    {"blk.0.attn_v.bias", {3}, zeros},
+    {"blk.0.attn_output.weight", {3,3}, projection},
+    {"blk.0.attn_output.bias", {3}, {0,0,1}},
+    {"blk.0.ffn_norm.weight", {3}, gain},
+    {"blk.0.ffn_norm.bias", {3}, zeros},
+    {"blk.0.ffn_up.weight", {3,1}, zeros},
+    {"blk.0.ffn_up.bias", {1}, {1}},
+    {"blk.0.ffn_down.weight", {1,3}, {0,0,1}},
+    {"blk.0.ffn_down.bias", {3}, zeros}};
+  if (!tied) {
+    embedding[3 * 4] = 0.0f;
+    embedding[3 * 4 + 2] = 1.0f;
+    tensors.push_back({"output.weight", {3,256}, embedding});
+  }
+  std::uint64_t offset = 0;
+  for (const auto& tensor : tensors) {
+    b.tensor(tensor.name, tensor.dims, 0, offset);
+    offset = (offset + tensor.values.size() * 4 + 31) & ~std::uint64_t{31};
+  }
+  b.align();
+  for (const auto& tensor : tensors) {
+    for (float value : tensor.values) b.put(value);
+    b.align();
+  }
+  return b;
+}
+}  // namespace
+
+NEURON_TEST(synapse_positions_affine_norm_gelu_and_projection) {
+  for (bool tied : {true, false}) {
+    fixture::File file(synapse_model(tied));
+    neuron::Model model(file.path);
+    CHECK_EQ(model.config().rotary_dims, 0u);
+    CHECK_EQ(model.config().head_size, 3u);
+    for (float position : {0.0f, 1.0f}) {
+      const auto logits = model.step(4);
+      REQUIRE(logits.size() == 256);
+      // Attention adds one to the last feature. The MLP adds GELU(1)
+      // to the same feature. Position one adds one to the middle feature.
+      const float third = 1.0f + 0.841192f;
+      const float mean = (1.0f + position + third) / 3.0f;
+      const float a = 1.0f - mean, b = position - mean, c = third - mean;
+      const float stddev = std::sqrt((a * a + b * b + c * c) / 3.0f + 0.75f);
+      CHECK_LT(std::abs(logits[4] - (tied ? a : c) / stddev), 1e-6f);
+      CHECK_LT(std::abs(logits[5] - b / stddev), 1e-6f);
+      CHECK_EQ(logits[0], 0.0f);
+    }
+    CHECK_THROWS_AS(model.step(4), std::runtime_error);
+    CHECK_THROWS_AS((neuron::Model{file.path, 3}), std::runtime_error);
+    neuron::Model shorter(file.path, 1);
+    CHECK_EQ(shorter.config().context, 1u);
+    CHECK(shorter.step(4) == model.forward(std::array<std::int32_t, 1>{4}));
+  }
+  fixture::File unsupported(synapse_model(true, 2));
+  CHECK_THROWS_AS(neuron::Model{unsupported.path}, std::runtime_error);
+}
