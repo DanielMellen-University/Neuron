@@ -115,3 +115,24 @@ NEURON_TEST(byte_bpe_rank_regex_boundaries_and_decode) {
   v.merges.push_back("a b"); CHECK_THROWS_AS(neuron::Tokenizer{v}, std::runtime_error);
   v = bpe_vocab(); v.merges.push_back("a missing"); CHECK_THROWS_AS(neuron::Tokenizer{v}, std::runtime_error);
 }
+
+NEURON_TEST(synapse_vocab_maps_every_byte_and_has_no_special_ids) {
+  fixture::Bytes b; b.header(0, 2); b.text("tokenizer.ggml.model", "synapse-byte");
+  b.key("tokenizer.ggml.tokens", 9); b.put<std::uint32_t>(8); b.put<std::uint64_t>(256);
+  for (unsigned byte = 0; byte < 256; ++byte) {
+    char name[7]; std::snprintf(name, sizeof(name), "<0x%02X>", byte);
+    b.string(name);
+  }
+  fixture::File f(b); neuron::Gguf g(f.path); neuron::Tokenizer tokenizer(g);
+  CHECK(tokenizer.encode("").empty());
+  const std::string mixed(" Café\0\xff", 8);
+  CHECK((tokenizer.encode(mixed) == std::vector<std::int32_t>{32, 67, 97, 102, 195, 169, 0, 255}));
+  CHECK_EQ(tokenizer.decode(tokenizer.encode(mixed)), mixed);
+  for (std::int32_t id = 0; id < 256; ++id) {
+    CHECK(!tokenizer.is_eog(id));
+    CHECK((tokenizer.encode(tokenizer.piece(id)) == std::vector<std::int32_t>{id}));
+  }
+  b.data.back() = static_cast<decltype(b.data)::value_type>('0');
+  fixture::File bad(b); neuron::Gguf malformed(bad.path);
+  CHECK_THROWS_AS(neuron::Tokenizer{malformed}, std::runtime_error);
+}

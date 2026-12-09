@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 
 namespace neuron {
@@ -20,6 +21,25 @@ float positive_float(const Gguf& file, const std::string& key, float fallback) {
   const auto result = v ? static_cast<float>(v->number()) : fallback;
   if (!std::isfinite(result) || result <= 0) fail("invalid parameter: " + key);
   return result;
+}
+void add_bias(std::span<float> output, std::span<const float> bias) {
+  for (std::size_t i = 0; i < bias.size(); ++i) output[i] += bias[i];
+}
+void layernorm(std::span<const float> input, std::span<const float> gain,
+               std::span<const float> bias, std::span<float> output, float epsilon) {
+  const auto width = static_cast<float>(input.size());
+  const float mean = std::accumulate(input.begin(), input.end(), 0.0f) / width;
+  float squared = 0.0f;
+  for (std::size_t i = 0; i < input.size(); ++i) {
+    output[i] = input[i] - mean;
+    squared += output[i] * output[i];
+  }
+  const float stddev = std::sqrt(squared / width + epsilon);
+  for (std::size_t i = 0; i < input.size(); ++i) output[i] = (output[i] / stddev) * gain[i] + bias[i];
+}
+float gelu(float value) {
+  const float gate = std::tanh(0.7978846f * value * (1.0f + 0.044715f * value * value));
+  return gate == -1.0f ? 0.0f : value * (0.5f * (1.0f + gate));
 }
 }  // namespace
 void Model::Weight::multiply(std::span<const float> input, std::span<float> output,
@@ -37,6 +57,7 @@ void Model::Weight::row(std::size_t index, std::span<float> output) const {
 Model::Weight Model::load(const std::string& name, std::initializer_list<std::uint64_t> dimensions) {
   const auto& t = file_.tensor(name);
   if (t.dimensions != std::vector<std::uint64_t>(dimensions)) fail("wrong shape for " + name);
+  if (synapse_ && t.type != 0) fail("Synapse tensors must be F32: " + name);
   const auto bytes = file_.tensor_data(t);
   Weight result;
   result.type = t.type;
@@ -51,7 +72,9 @@ Model::Weight Model::load(const std::string& name, std::initializer_list<std::ui
 }
 Model::Model(const std::string& path, std::size_t context_override) : file_(path) {
   const auto architecture = file_.at("general.architecture").string();
-  if (architecture != "llama" && architecture != "qwen2") fail("only dense llama and qwen2 models are supported");
+  synapse_ = architecture == "synapse";
+  if (!synapse_ && architecture != "llama" && architecture != "qwen2") fail("unsupported architecture: " + architecture);
+  if (synapse_ && file_.at("synapse.version").uint() != 1) fail("unsupported Synapse format version");
   const auto key = architecture + ".";
   if (const auto* scaling = file_.find(key + "rope.scaling.type"))
     if (scaling->string() != "none") fail("RoPE scaling is not supported");
@@ -61,18 +84,28 @@ Model::Model(const std::string& path, std::size_t context_override) : file_(path
   c.hidden = dimension(file_, key + "feed_forward_length");
   c.layers = dimension(file_, key + "block_count");
   c.heads = dimension(file_, key + "attention.head_count");
-  c.kv_heads = file_.find(key + "attention.head_count_kv") ? dimension(file_, key + "attention.head_count_kv") : c.heads;
+  c.kv_heads = !synapse_ && file_.find(key + "attention.head_count_kv")
+      ? dimension(file_, key + "attention.head_count_kv") : c.heads;
   if (c.width % c.heads != 0 || c.heads % c.kv_heads != 0) fail("incompatible attention head counts");
   c.head_size = c.width / c.heads;
-  c.rotary_dims = file_.find(key + "rope.dimension_count") ? dimension(file_, key + "rope.dimension_count") : c.head_size;
-  if (c.rotary_dims > c.head_size || c.rotary_dims % 2 != 0) fail("invalid RoPE dimension count");
   c.context = dimension(file_, key + "context_length");
   if (context_override > 1048576) fail("context override exceeds resource limit");
-  if (context_override != 0) c.context = context_override;
   c.vocabulary = file_.at("tokenizer.ggml.tokens").array().size();
   if (c.vocabulary == 0 || c.vocabulary > static_cast<std::size_t>(INT32_MAX)) fail("invalid vocabulary size");
-  c.rms_epsilon = positive_float(file_, key + "attention.layer_norm_rms_epsilon", 1e-5f);
-  c.rope_base = positive_float(file_, key + "rope.freq_base", 10000);
+  if (synapse_) {
+    if (c.vocabulary != 256 || file_.at("tokenizer.ggml.model").string() != "synapse-byte")
+      fail("Synapse requires a 256-token byte vocabulary");
+    if (context_override > c.context) fail("context override exceeds learned positions");
+    layer_norm_epsilon_ = positive_float(file_, key + "attention.layer_norm_epsilon", 1e-5f);
+    positions_ = load("position_embd.weight", {c.width, c.context});
+    output_norm_bias_ = load("output_norm.bias", {c.width});
+  } else {
+    c.rotary_dims = file_.find(key + "rope.dimension_count") ? dimension(file_, key + "rope.dimension_count") : c.head_size;
+    if (c.rotary_dims > c.head_size || c.rotary_dims % 2 != 0) fail("invalid RoPE dimension count");
+    c.rms_epsilon = positive_float(file_, key + "attention.layer_norm_rms_epsilon", 1e-5f);
+    c.rope_base = positive_float(file_, key + "rope.freq_base", 10000);
+  }
+  if (context_override != 0) c.context = context_override;
   const auto kv_width = c.kv_heads * c.head_size;
   embedding_ = load("token_embd.weight", {c.width, c.vocabulary});
   output_norm_ = load("output_norm.weight", {c.width});
@@ -86,14 +119,22 @@ Model::Model(const std::string& path, std::size_t context_override) : file_(path
     l.q = load(prefix + "attn_q.weight", {c.width, c.width});
     l.k = load(prefix + "attn_k.weight", {c.width, kv_width});
     l.v = load(prefix + "attn_v.weight", {c.width, kv_width});
-    if (architecture == "qwen2") {
+    if (architecture == "qwen2" || synapse_) {
       l.q_bias = load(prefix + "attn_q.bias", {c.width});
       l.k_bias = load(prefix + "attn_k.bias", {kv_width});
       l.v_bias = load(prefix + "attn_v.bias", {kv_width});
     }
     l.attn_output = load(prefix + "attn_output.weight", {c.width, c.width});
     l.ffn_norm = load(prefix + "ffn_norm.weight", {c.width});
-    l.gate = load(prefix + "ffn_gate.weight", {c.width, c.hidden});
+    if (synapse_) {
+      l.attn_norm_bias = load(prefix + "attn_norm.bias", {c.width});
+      l.attn_output_bias = load(prefix + "attn_output.bias", {c.width});
+      l.ffn_norm_bias = load(prefix + "ffn_norm.bias", {c.width});
+      l.up_bias = load(prefix + "ffn_up.bias", {c.hidden});
+      l.down_bias = load(prefix + "ffn_down.bias", {c.width});
+    } else {
+      l.gate = load(prefix + "ffn_gate.weight", {c.width, c.hidden});
+    }
     l.up = load(prefix + "ffn_up.weight", {c.width, c.hidden});
     l.down = load(prefix + "ffn_down.weight", {c.hidden, c.width});
     layers_.push_back(std::move(l));
@@ -126,10 +167,15 @@ std::span<const float> Model::step_view(std::int32_t token, bool output) {
   auto& attention = attention_; auto& projected = projected_; auto& gate = gate_; auto& up = up_;
   auto scores = std::span(scores_).first(position_ + 1);
   embedding_.row(static_cast<std::size_t>(token), x);
-  const float theta_step = std::pow(c.rope_base, -2.0f / static_cast<float>(c.rotary_dims));
-  float theta = static_cast<float>(position_);
-  for (std::size_t i = 0; i < c.rotary_dims / 2; ++i) {
-    rope_cos_[i] = std::cos(theta); rope_sin_[i] = std::sin(theta); theta *= theta_step;
+  if (synapse_) {
+    positions_.row(position_, projected);
+    add_bias(x, projected);
+  } else {
+    const float theta_step = std::pow(c.rope_base, -2.0f / static_cast<float>(c.rotary_dims));
+    float theta = static_cast<float>(position_);
+    for (std::size_t i = 0; i < c.rotary_dims / 2; ++i) {
+      rope_cos_[i] = std::cos(theta); rope_sin_[i] = std::sin(theta); theta *= theta_step;
+    }
   }
   auto rotate = [&](std::span<float> values) {
     for (std::size_t h = 0; h < values.size(); h += c.head_size) {
@@ -143,16 +189,19 @@ std::span<const float> Model::step_view(std::int32_t token, bool output) {
     }
   };
   const float scale = 1.0f / std::sqrt(static_cast<float>(c.head_size));
+  auto normalize = [&](const Weight& gain, const Weight& bias) {
+    if (synapse_) layernorm(x, gain.data, bias.data, normalized, layer_norm_epsilon_);
+    else scalar::rmsnorm(x, gain.data, normalized, c.rms_epsilon);
+  };
   for (auto& l : layers_) {
-    scalar::rmsnorm(x, l.attn_norm.data, normalized, c.rms_epsilon);
+    normalize(l.attn_norm, l.attn_norm_bias);
     l.q.multiply(normalized, q, c.width, c.width);
     l.k.multiply(normalized, k, kv_width, c.width);
     l.v.multiply(normalized, v, kv_width, c.width);
-    if (!l.q_bias.data.empty()) {
-      for (std::size_t d = 0; d < c.width; ++d) q[d] += l.q_bias.data[d];
-      for (std::size_t d = 0; d < kv_width; ++d) { k[d] += l.k_bias.data[d]; v[d] += l.v_bias.data[d]; }
-    }
-    rotate(q); rotate(k);
+    add_bias(q, l.q_bias.data);
+    add_bias(k, l.k_bias.data);
+    add_bias(v, l.v_bias.data);
+    if (!synapse_) { rotate(q); rotate(k); }
     l.keys.insert(l.keys.end(), k.begin(), k.end()); l.values.insert(l.values.end(), v.begin(), v.end());
     for (std::size_t h = 0; h < c.heads; ++h) {
       const auto group = h / (c.heads / c.kv_heads);
@@ -170,17 +219,25 @@ std::span<const float> Model::step_view(std::int32_t token, bool output) {
       }
     }
     l.attn_output.multiply(attention, projected, c.width, c.width);
-    for (std::size_t d = 0; d < c.width; ++d) x[d] += projected[d];
-    scalar::rmsnorm(x, l.ffn_norm.data, normalized, c.rms_epsilon);
-    l.gate.multiply(normalized, gate, c.hidden, c.width);
+    add_bias(projected, l.attn_output_bias.data);
+    add_bias(x, projected);
+    normalize(l.ffn_norm, l.ffn_norm_bias);
     l.up.multiply(normalized, up, c.hidden, c.width);
-    for (std::size_t d = 0; d < c.hidden; ++d) gate[d] = (gate[d] / (1.0f + std::exp(-gate[d]))) * up[d];
-    l.down.multiply(gate, projected, c.width, c.hidden);
-    for (std::size_t d = 0; d < c.width; ++d) x[d] += projected[d];
+    if (synapse_) {
+      add_bias(up, l.up_bias.data);
+      std::transform(up.begin(), up.end(), up.begin(), gelu);
+      l.down.multiply(up, projected, c.width, c.hidden);
+      add_bias(projected, l.down_bias.data);
+    } else {
+      l.gate.multiply(normalized, gate, c.hidden, c.width);
+      for (std::size_t d = 0; d < c.hidden; ++d) gate[d] = (gate[d] / (1.0f + std::exp(-gate[d]))) * up[d];
+      l.down.multiply(gate, projected, c.width, c.hidden);
+    }
+    add_bias(x, projected);
   }
   ++position_;
   if (!output) return {};
-  scalar::rmsnorm(x, output_norm_.data, normalized, c.rms_epsilon);
+  normalize(output_norm_, output_norm_bias_);
   output_.multiply(normalized, logits_, c.vocabulary, c.width);
   return logits_;
 }

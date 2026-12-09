@@ -15,7 +15,8 @@ struct ModelConfig {
   bool rope_neox;
 };
 
-// Dense llama or Qwen2 transformer. F32/Q8_0/Q4_0 stay mapped; F16 weights are converted
+// Dense Llama, Qwen2, or Synapse transformer. F32 and quantized matrices stay mapped.
+// F16 weights are converted
 // once on load. Activations and the single-sequence K/V state use FP32.
 class Model {
  public:
@@ -43,12 +44,15 @@ class Model {
   };
   struct Layer {
     Weight attn_norm, q, k, v, q_bias, k_bias, v_bias, attn_output, ffn_norm, gate, up, down;
+    Weight attn_norm_bias, attn_output_bias, ffn_norm_bias, up_bias, down_bias;
     std::vector<float> keys, values;
   };
   Weight load(const std::string& name, std::initializer_list<std::uint64_t> dimensions);
   Gguf file_;
   ModelConfig config_{};
-  Weight embedding_, output_norm_, output_;
+  bool synapse_ = false;
+  float layer_norm_epsilon_ = 0.0f;
+  Weight embedding_, positions_, output_norm_, output_norm_bias_, output_;
   std::vector<Layer> layers_;
   std::vector<float> x_, normalized_, q_, k_, v_, attention_, projected_, gate_, up_, scores_, logits_;
   std::vector<float> rope_cos_, rope_sin_;

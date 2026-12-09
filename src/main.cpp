@@ -48,7 +48,8 @@ void print_usage() {
       "       neuron chat -m MODEL [-n 128] [--system TEXT] [--ctx-size N] [sampling flags] [--stop TEXT]...\n"
       "       neuron inspect -m MODEL [--no-tensors] [--array-items N] [--json] [--key KEY]\n"
       "       neuron serve -m MODEL [--host 127.0.0.1] [--port 8080] [--ctx-size N] [-n 128] [sampling flags]\n"
-      "\nDense llama and Qwen2 GGUF models with F32/F16/Q8_0/Q4_0/Q4_K/Q6_K weights.\n"
+      "\nDense Llama and Qwen2 GGUF models with F32/F16/Q8_0/Q4_0/Q4_K/Q6_K weights.\n"
+      "Synapse GGUF models use F32 and default to their learned context length.\n"
       "--prompt-file FILE reads prompt bytes instead of -p; use - for standard input.\n"
       "--pieces prints one token per line: ID, vocabulary entry and decoded bytes.\n"
       "detokenize decodes IDs separated by commas, spaces or brackets (tokenize output works).\n"
@@ -63,7 +64,7 @@ void print_usage() {
       "--stop TEXT ends generation before TEXT; repeat it for more stop strings.\n"
       "--threads N sets total matmul threads (default NEURON_THREADS or 1).\n"
       "--isa auto|scalar|avx2|avx512|vnni overrides NEURON_ISA.\n"
-      "--ctx-size defaults to 2048, matching the M1 reference context.\n");
+      "--ctx-size defaults to 2048 for Llama and Qwen2.\n");
 }
 std::size_t count(std::string_view text) {
   std::size_t value = 0;
@@ -139,7 +140,7 @@ int execute(int argc, char** argv) {
   if (command != "run" && command != "tokenize" && command != "logits" && command != "template" && command != "perplexity" && command != "chat" && command != "serve" && command != "inspect" && command != "detokenize") throw std::invalid_argument("unknown command: " + command);
   std::string path, prompt, output, teacher_file;
   bool has_prompt = false, greedy = false, json = false, add_special = true, parse_special = true;
-  bool chat = false, recompute = false, has_system = false, pieces = false;
+  bool chat = false, recompute = false, has_system = false, pieces = false, context_given = false;
   neuron::InspectOptions inspect;
   std::string inspect_key;
   std::string system;
@@ -170,7 +171,10 @@ int execute(int argc, char** argv) {
     else if (option == "--message" && command != "perplexity") { const auto role = value(); messages.push_back({role, value()}); chat = true; }
     else if (option == "--teacher-tokens" && command == "run") teacher_file = value();
     else if (option == "--recompute" && command == "run") recompute = true;
-    else if (option == "--ctx-size" && command != "tokenize" && command != "template") context = count(value());
+    else if (option == "--ctx-size" && command != "tokenize" && command != "template") {
+      context = count(value());
+      context_given = true;
+    }
     else if (option == "--output" && command == "logits") output = value();
     else if (option == "--greedy" && command == "run") greedy = true;
     else if (option == "--temp" && (command == "run" || command == "chat" || command == "serve")) { sampling.temperature = real(value(), "--temp"); has_temperature = true; }
@@ -262,6 +266,12 @@ int execute(int argc, char** argv) {
     return 0;
   }
   if (command == "tokenize") { ids(tokens); std::printf("\n"); return 0; }
+  if (file.at("general.architecture").string() == "synapse") {
+    const auto learned = file.at("synapse.context_length").uint();
+    if (learned == 0 || learned > 1048576) throw std::invalid_argument("invalid Synapse context length");
+    if (context_given && context > learned) throw std::invalid_argument("context override exceeds learned positions");
+    if (!context_given) context = static_cast<std::size_t>(learned);
+  }
   if (command == "run" && !greedy && !has_temperature) throw std::invalid_argument("run requires --greedy or --temp T");
   if (command == "logits" && output.empty()) throw std::invalid_argument("logits requires --output FILE");
   if (command == "perplexity") {
